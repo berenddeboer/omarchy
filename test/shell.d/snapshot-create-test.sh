@@ -33,6 +33,16 @@ chmod +x "$fake_bin/omarchy-version"
 printf '#!/bin/bash\necho limine\n' >"$fake_bin/omarchy-boot-backend"
 chmod +x "$fake_bin/omarchy-boot-backend"
 
+cat >"$fake_bin/findmnt" <<'STUB'
+#!/bin/bash
+if [[ $* == *FSTYPE* ]]; then
+  echo btrfs
+else
+  exec /usr/bin/findmnt "$@"
+fi
+STUB
+chmod +x "$fake_bin/findmnt"
+
 # Snapper with no configs: list-configs prints only the CSV header.
 cat >"$fake_bin/snapper" <<'STUB'
 #!/bin/bash

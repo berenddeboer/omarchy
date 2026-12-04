@@ -16,6 +16,53 @@ if [[ -z $COMMAND ]]; then
   exit 1
 fi
 
+if [[ $(findmnt -n -o FSTYPE /) == "zfs" ]]; then
+  omarchy-cmd-missing zfs && exit 127
+  case "$COMMAND" in
+  create)
+    DESC="$(omarchy-version 2>/dev/null || echo unknown)"
+    version=${DESC//[^A-Za-z0-9_.:-]/-}
+    snapshot="omarchy-$version-$(date +%Y%m%d%H%M%S)"
+    datasets=("$(findmnt -n -o SOURCE /)")
+    if [[ $(findmnt -n -o FSTYPE "$HOME" 2>/dev/null || true) == "zfs" ]]; then
+      home_dataset=$(findmnt -n -o SOURCE "$HOME")
+      [[ $home_dataset == "${datasets[0]}" ]] || datasets+=("$home_dataset")
+    fi
+
+    echo -e "\e[32m$(omarchy-i18n snapshot.create)\e[0m"
+    snapshot_targets=()
+    for dataset in "${datasets[@]}"; do
+      snapshot_targets+=("$dataset@$snapshot")
+    done
+    sudo zfs snapshot "${snapshot_targets[@]}"
+
+    for dataset in "${datasets[@]}"; do
+      mapfile -t snapshots < <(sudo zfs list -H -t snapshot -o name -s creation -d 1 "$dataset" 2>/dev/null | awk -v prefix="$dataset@omarchy-" 'index($0, prefix) == 1' || true)
+      while ((${#snapshots[@]} > 5)); do
+        sudo zfs destroy "${snapshots[0]}"
+        snapshots=("${snapshots[@]:1}")
+      done
+    done
+    ;;
+  list)
+    sudo zfs list -t snapshot -d 1 "$(findmnt -n -o SOURCE /)"
+    ;;
+  restore)
+    echo "Restoring ZFS snapshots from the boot menu is not supported" >&2
+    exit 2
+    ;;
+  boot)
+    echo "Booting into a ZFS snapshot is not supported" >&2
+    exit 2
+    ;;
+  *)
+    echo "$USAGE" >&2
+    exit 1
+    ;;
+  esac
+  exit 0
+fi
+
 if omarchy-cmd-missing snapper; then
   exit 127 # omarchy-update can use this to just ignore if snapper is not available
 fi

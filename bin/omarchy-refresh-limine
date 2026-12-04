@@ -20,5 +20,7 @@ else
   sudo cp "$OMARCHY_PATH/default/limine/limine.conf" /boot/limine.conf
 
   sudo limine-update
-  sudo limine-snapper-sync
+  if [[ $(findmnt -n -o FSTYPE /) == "btrfs" ]]; then
+    sudo limine-snapper-sync
+  fi
 fi

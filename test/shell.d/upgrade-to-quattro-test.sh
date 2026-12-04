@@ -266,6 +266,7 @@ exercise_package_install() {
       [[ $* != *omarchy-realtime-repair* ]] || return "$repair_status"
     }
     use_dev_packages=0
+    local_packages_dir=""
     root_path=$package_root_path
     eval "install_omarchy_quattro_packages() { $packages_body
 }"
