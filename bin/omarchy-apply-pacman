@@ -83,6 +83,12 @@ else
   cat "$profile/mirrorlist-$channel.prepend" "$templates/mirrorlist-$channel" > "$staging/mirrorlist"
 fi
 
+# Preserve the target's ArchZFS configuration in both rendered and applied files.
+archzfs_repo=$(omarchy_pacman_archzfs_repo "$etc/pacman.conf")
+if [[ -n $archzfs_repo ]] && ! grep -q '^\[archzfs\]$' "$staging/pacman.conf"; then
+  printf '\n%s\n' "$archzfs_repo" >>"$staging/pacman.conf"
+fi
+
 if [[ -z $render_dir ]]; then
   mkdir -p "$etc/pacman.d"
   for file in pacman.conf pacman.d/mirrorlist; do

@@ -1,5 +1,7 @@
 # Omarchy
 
+> **ZFS support:** This branch adds ZFS support to Omarchy. It exists to make Omarchy usable on ZFS-based systems.
+
 Omarchy is a beautiful, fun & agentic Linux distribution by DHH.
 
 Read more at [omarchy.org](https://omarchy.org).

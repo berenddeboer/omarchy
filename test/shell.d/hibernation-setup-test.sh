@@ -26,7 +26,14 @@ printf '#!/bin/bash\necho limine\n' >"$rtmp/bin/omarchy-boot-backend"
 printf '#!/bin/bash\nexit 0\n' >"$rtmp/bin/swaplabel"
 printf '#!/bin/bash\n[[ $1 == --show ]] && echo "$SWAP_FILE_PATH"\nexit 0\n' >"$rtmp/bin/swapon"
 printf '#!/bin/bash\nif [[ $1 == inspect-internal ]]; then [[ ${LOOKUP:-} == fail ]] && exit 1; echo 4242; fi\nexit 0\n' >"$rtmp/bin/btrfs"
-printf '#!/bin/bash\n[[ $2 == SOURCE ]] && echo "$SWAP_SOURCE"\n[[ $2 == UUID ]] && echo "$SWAP_UUID"\nexit 0\n' >"$rtmp/bin/findmnt"
+cat >"$rtmp/bin/findmnt" <<'SH'
+#!/bin/bash
+case "$*" in
+  "-n -o FSTYPE /") echo "${TEST_FSTYPE:-btrfs}" ;;
+  "-no SOURCE -T "*) echo "$SWAP_SOURCE" ;;
+  "-no UUID -T "*) echo "$SWAP_UUID" ;;
+esac
+SH
 
 # Root ownership is not the test's to give.
 cat >"$rtmp/bin/sudo" <<'SH'
@@ -297,3 +304,10 @@ LC_ALL='' PROMPT_LOG="$rtmp/prompt" SWAP_SOURCE="/dev/nvme0n1p2[/@]" setup ||
 [[ $(<"$rtmp/prompt") == "confirm Use 31Gi on boot drive to make hibernation available?" ]] ||
   fail "hibernation setup reads memory size independently of the user's locale"
 pass "hibernation setup reads memory size independently of the user's locale"
+
+TEST_FSTYPE=zfs PROMPT_LOG="$rtmp/zfs-prompt" SWAP_SOURCE="zroot/ROOT/default" setup ||
+  fail "ZFS hibernation setup is a nonfatal skip" "$(<"$rtmp/out")"
+[[ $(<"$rtmp/out") == *"requires Btrfs root filesystem"* ]] ||
+  fail "hibernation setup says why it skips a non-Btrfs root" "$(<"$rtmp/out")"
+[[ ! -e $rtmp/zfs-prompt ]] || fail "hibernation setup does not prompt on a non-Btrfs root"
+pass "hibernation setup skips a root without a swapfile to resume from"
