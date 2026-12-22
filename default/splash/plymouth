@@ -26,11 +26,18 @@ answering() {
 # Whether the volume the command opens is open already. Another unlock agent,
 # such as a remote SSH unlock or a key file helper, may open it while the
 # prompt waits, and every attempt then fails with "Device already exists".
-# The name is the argument after the device in `cryptsetup open [options]
-# <device> <name>`, as the encrypt hook writes the command; another command
-# names no volume, and is never taken as unlocked.
+# ArchZFS names the encryption root in its load-key command. For cryptsetup
+# the name follows the device in `cryptsetup open [options] <device> <name>`.
 unlocked() {
   local open="" skip="" count=0 argument
+
+  # ArchZFS can also be unlocked over SSH while the prompt is up.
+  case $1 in
+    "zfs load-key "*)
+      [ "$(zfs get -H -o value keystatus "${1#zfs load-key }")" = available ]
+      return
+      ;;
+  esac
 
   # Unquoted on purpose: Plymouth splits the command on spaces.
   for argument in $1; do

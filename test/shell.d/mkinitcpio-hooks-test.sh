@@ -138,6 +138,22 @@ grep -q "contradictory platform identity" "$test_tmp/contradiction.err" ||
   fail "a platform the detector cannot place stops the build" "stderr: $(<"$test_tmp/contradiction.err")"
 pass "a platform the detector cannot place stops the build"
 
+# Existing ZFS installations pin Plymouth in the installer override. Both
+# layouts must expose a usable prompt even with older ArchZFS hooks.
+new_etc
+zfs_hook="$test_tmp/zfs"
+sed -i -e "s|/etc/initcpio/hooks/zfs|$zfs_hook|g" "$etc/mkinitcpio.conf.d/omarchy_zfs.conf"
+zfs_hooks="${omarchy_hooks%% encrypt *} zfs filesystems"
+echo 'for provider in /etc/zfs/initramfs-tools-load-key.d/*; do :; done' >"$zfs_hook"
+drop_in omarchy_hooks.conf <<'CONF'
+HOOKS=(base udev plymouth keyboard autodetect microcode modconf kms keymap consolefont block zfs filesystems)
+CONF
+assert_hooks "older ZFS installs switch from Plymouth to the Omarchy prompt" x86 "$zfs_hooks"
+sed -n '/^cat >.*omarchy_hooks.conf /,/^EOF$/ { /^cat /d; /^EOF$/d; p; }' "$ROOT/install/config/zfs.sh" | drop_in omarchy_hooks.conf
+assert_hooks "fresh ZFS installs keep the upstream splash order" x86 "$zfs_hooks"
+: >"$zfs_hook"
+assert_hooks "ArchZFS without providers keeps the console available" x86 "${zfs_hooks/ omarchy-splash/}"
+
 # A Mac that set up its own initramfs before the Apple boot package keeps it:
 # busybox encrypt unlocks through cryptdevice=, which sd-encrypt cannot parse,
 # and the asahi hook carries the firmware. The asahi hook marks such a root off

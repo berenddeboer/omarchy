@@ -140,11 +140,19 @@ if [[ ${1:-} == "-y" ]] || omarchy-update-confirm; then
   # after it frees nothing until that snapshot ages out.
   omarchy-update-pkg-prune
 
-  # 127 means Snapper is deliberately absent. Any other failure already said
-  # what went wrong, and a missing snapshot is not worth blocking an update
-  # over, but it must not pass for one either.
-  omarchy-snapshot create || (($? == 127)) ||
-    echo -e "\e[33m$(omarchy-i18n update.noSnapshot)\e[0m" >&2
+  # On a managed ZFS root the recovery UKI must be published before the
+  # update can replace the kernel. A booted clone fails the store guard here.
+  boot_store=${OMARCHY_BOOT_STORE:-/var/lib/omarchy/boot}
+  zfs_checkpoint=""
+  if [[ -f $boot_store/state ]] && grep -q '^zfs_root=.' "$boot_store/state" && grep -qx 'phase=active' "$boot_store/state"; then
+    zfs_checkpoint=$(date +%s)
+    OMARCHY_ZFS_CHECKPOINT=$zfs_checkpoint omarchy-snapshot create
+    [[ -s $boot_store/zfs/$zfs_checkpoint ]] || { echo "$(omarchy-i18n snapshot.bootEntryFailed)" >&2; exit 1; }
+  else
+    # 127 means Snapper is deliberately absent.
+    omarchy-snapshot create || (($? == 127)) ||
+      echo -e "\e[33m$(omarchy-i18n update.noSnapshot)\e[0m" >&2
+  fi
 
   omarchy-update-stay-awake start
 
@@ -210,11 +218,16 @@ if [[ ${1:-} == "-y" ]] || omarchy-update-confirm; then
   # The last sudo-capable step: the boot files every package step left, AUR
   # packages' initramfs rebuilds included, must be shown to boot the updated
   # system. Until it passes, the update neither finishes nor offers a reboot.
-  if [[ -n $(omarchy-lifecycle-dispatch --resolve update-verify 2>/dev/null || true) ]]; then
+  if [[ -n $zfs_checkpoint || -n $(omarchy-lifecycle-dispatch --resolve update-verify 2>/dev/null || true) ]]; then
     ensure_update_authorization
   fi
   boot_verified=1
   omarchy-update-boot || boot_verified=0
+  if [[ -n $zfs_checkpoint ]]; then
+    if [[ ! -s $boot_store/zfs/$zfs_checkpoint ]] || ! sudo omarchy-boot-sync verify; then
+      boot_verified=0
+    fi
+  fi
   resume_keyring_wkd_sync
   end_update_authorization
 

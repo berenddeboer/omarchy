@@ -73,6 +73,35 @@ sync_boot() {
 
 builds() { [[ -f $test_tmp/ukify.log ]] && wc -l <"$test_tmp/ukify.log" || echo 0; }
 
+# ZFS has no Btrfs top level. Publish from the root dataset and never
+# interpret a leftover .snapshots tree as menu entries.
+new_machine
+mv "$test_tmp/top/@" "$test_tmp/root"
+echo zfs_root=zroot/ROOT/default >"$test_tmp/store/state"
+printf '#!/bin/bash\necho -\n' >"$test_tmp/bin/zfs"
+chmod +x "$test_tmp/bin/zfs"
+add_snapshot "$test_tmp/root" 12 live
+sync_boot OMARCHY_BOOT_LIVE_ROOT="$test_tmp/root"
+[[ -s $test_tmp/esp/EFI/Linux/$(file_of live) ]] && ! grep -q snapshot- "$test_tmp/store/entries" ||
+  fail "ZFS publishes only live kernels" "$(cat "$test_tmp/store/entries")"
+pass "ZFS ignores Btrfs snapshot pins when publishing live entries"
+
+# The initrd gives zfs= precedence over root=. The command line must
+# unambiguously select the clone and leave the console to the key prompt.
+(
+  source <(sed -n '/^zfs_cmdline() {/,/^}/p; /^die() {/,/^}/p' "$ROOT/bin/omarchy-boot-sync")
+  ZFS_ROOT=tank/ROOT/default
+  zfs() { echo tank; }
+  args="root=ZFS=$ZFS_ROOT ro resume=/dev/sda resume_offset=12 zfs_boot_only=1 disablehooks=other"
+  out=$(zfs_cmdline "$args" tank/ROOT/test)
+  [[ $out == "root=ZFS=tank/ROOT/test zfs_boot_only=1 disablehooks=other,plymouth rw noresume" ]] ||
+    fail "the clone boots writable without resuming the live root or losing the ZFS prompt" "$out"
+  if out=$(zfs_cmdline "$args zfs=bootfs" tank/ROOT/test 2>&1); then
+    fail "a second selector could silently boot the live dataset"
+  fi
+)
+pass "ZFS recovery selects only its clone and leaves the console available for decryption"
+
 # A kernel removed while the switch was on trial (no removal hook ran) is
 # still the preferred kernel and still has a current image. The sync drops
 # both instead of pointing loader.conf at an image it no longer publishes.

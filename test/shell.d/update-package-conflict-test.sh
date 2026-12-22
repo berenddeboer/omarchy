@@ -47,7 +47,16 @@ fi
 echo "upgrade complete"
 STUB
 
-chmod +x "$stub_bin/sudo" "$stub_bin/systemd-run" "$stub_bin/pacman"
+cat >"$stub_bin/expac" <<'STUB'
+#!/bin/bash
+case "$*" in
+  "-Q %D pinta") echo "bash  dotnet-runtime-10.0  gtk4" ;;
+  "-Q %P dotnet-runtime") echo "dotnet-runtime=10.0  dotnet-runtime-10.0" ;;
+  "-S %n dotnet-runtime-10.0") echo "dotnet-runtime-10.0" ;;
+esac
+STUB
+
+chmod +x "$stub_bin/sudo" "$stub_bin/systemd-run" "$stub_bin/pacman" "$stub_bin/expac"
 
 # Everything a blocked qemu-common upgrade leaves on stderr, and no more. The
 # ":: ... Remove qemu-block-gluster? [y/N]" pacman asked is deliberately absent:
@@ -107,6 +116,12 @@ run_on_terminal || fail "a package conflict is not resolved on a terminal"
 [[ $(call_line 2 args) != *"--ask"* ]] ||
   fail "the interactive retry answers pacman's questions from a bitmask instead"
 pass "a package conflict is put back to the person running the update"
+
+for attempt in 1 2; do
+  [[ " $(call_line "$attempt" args) " == *" dotnet-runtime-10.0 "* ]] ||
+    fail "upgrade attempt $attempt would leave Pinta without its .NET 10 runtime"
+done
+pass "the full upgrade and its interactive retry preserve Pinta's .NET 10 dependency"
 
 [[ $(call_line 2 tty0) == "yes" && $(call_line 2 tty2) == "yes" ]] ||
   fail "the interactive retry cannot be answered: pacman has no terminal left"

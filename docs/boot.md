@@ -2,6 +2,30 @@
 
 New full-disk UEFI x86 installs default to systemd-boot. Free-space installs beside Windows can boot systemd-boot from Windows' ESP on installers that support the shared ESP layout (see Partitions). Other installers may keep Limine or use a separate ESP. Older x86 installs stay on Limine until `omarchy-boot-switch` moves them. Opt-in x86_64 Secure Boot works with Omarchy's Root CA and `omarchy-boot-secure` (see [`docs/secure-boot.md`](secure-boot.md)). A Microsoft-signed shim is required only for stock factory keys or locked-down firmware that hides key management, and shim review's established second stages are GRUB and systemd-boot. This page is the reference for the systemd-boot side. BIOS installs and Intel Macs stay on Limine. The switch also leaves Limine in place on machines with an MBR EFI system partition. Apple Silicon uses its own platform package.
 
+## ZFS roots on this branch
+
+The paired ISO uses systemd-boot on supported UEFI installs. It builds the initramfs on the target with the ZFS module, pool import hook and hostid. The boot store is a directory on the root dataset, identified by `zfs_root` in its state file. The Btrfs snapshot and restore steps below do not apply.
+
+On an existing Omarchy ZFS install the migration stages the packaged switch. Check progress with `omarchy boot switch status`. Reboot once to try the new image and a second time to finish the package swap. The first boot must select an Omarchy-managed UKI on the recorded dataset; booting a Limine-built UKI through systemd-boot does not count. Until the package swap starts, `omarchy boot switch revert` restores the previous firmware order and ESP files. If firmware returns to Limine, use `omarchy boot switch --check` before retrying with `omarchy boot switch`.
+
+### Boot a previous ZFS root
+
+With an active systemd-boot UKI store, `omarchy update` (including `-y`) runs `omarchy snapshot create` before changing packages. Hold **Space** as the firmware hands off to systemd-boot and choose **Omarchy snapshot** with the desired date and time. From a running system, `omarchy snapshot list` shows the numbers for `omarchy snapshot boot NUMBER`, which selects a one-time boot.
+
+The updater already on disk takes the snapshot. When upgrading from a package that only takes plain ZFS snapshots, that first snapshot has no boot entry. Run `omarchy snapshot create` after the upgrade to add a boot entry for the newly installed system, or let the next update create it.
+
+The entry boots a writable copy-on-write clone, for example `zroot/ROOT/omarchy-1797636153` from `zroot/ROOT/default@omarchy-boot-1797636153`. Check with `findmnt -n -o SOURCE /`. The next ordinary boot starts the live root. The clone retains its own changes until it expires; copy any repairs you want to keep to the live root. The boot store rejects updates from the clone. There is no automatic rollback or promotion.
+
+Only the root dataset changes. Separate datasets, including home, stay current. A mounted ZFS home still gets a snapshot, but it is never substituted at boot. Independently encrypted homes unlock at login through PAM.
+
+### Unlocking an encrypted ZFS root
+
+With `keyformat=passphrase` and `keylocation=prompt`, both normal and snapshot boots use the Omarchy unlock screen. ArchZFS calls the key provider in `default/splash/zfs-load-key` for the encryption root, which may be an ancestor of the boot dataset. The splash feeds the passphrase to `zfs load-key` on standard input. Escape switches to the console. Omitting `splash` from the kernel command line also gives a console prompt.
+
+The `omarchy_zfs.conf` drop-in selects the splash for current and older ISO hook lists. When ArchZFS lacks key providers or the graphical runtime is missing, it leaves the console free. The UKI's `disablehooks=plymouth` protects older images that still use the Plymouth daemon. It leaves `omarchy-splash` enabled. Existing snapshot images keep the unlock behavior they were built with.
+
+`omarchy-boot-sync zfs-snapshot` freezes the preferred kernel and initramfs in a standalone Type #2 UKI under `EFI/Linux/omarchy-zfs-<machine>-<number>.efi`, with the clone in its embedded command line. The live image collector leaves these files alone. The store's `zfs/<number>` records the clone and origin GUIDs and the UKI checksum. Verification runs before the update and after package changes. The five newest entries are retained, plus protected clones (mounted, selected in EFI, or with their own children or snapshots). Allow space for one more UKI during rotation. The standalone-kernel Secure Boot renderer does not support this workflow.
+
 ## Which loader a machine boots
 
 `omarchy-boot-backend` prints `systemd-boot`, `limine` or `none`. `--managed` prints every loader whose boot images must be kept current, which is both of them while a switch is on trial. An Apple Silicon Mac has Limine's tools from its boot package but counts as `limine` only once it carries the Limine gate marker (`/var/lib/omarchy/limine.enabled`); before that it is `none`, and its own boot package builds its boot images, since the gate refuses a Limine build there (status 100). Code that changes the initramfs or the kernel command line goes through two commands that handle both loaders:

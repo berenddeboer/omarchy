@@ -16,12 +16,58 @@ if [[ -z $COMMAND ]]; then
   exit 1
 fi
 
-if omarchy-cmd-missing snapper; then
+backend=$(omarchy-boot-backend 2>/dev/null || echo limine)
+if [[ $(findmnt -n -o FSTYPE /) == "zfs" ]]; then
+  omarchy-cmd-missing zfs && exit 127
+  case "$COMMAND" in
+  create)
+    datasets=("$(findmnt -n -o SOURCE /)")
+    if [[ $(findmnt -n -o FSTYPE "$HOME" 2>/dev/null || true) == "zfs" ]]; then
+      home_dataset=$(findmnt -n -o SOURCE "$HOME")
+      [[ $home_dataset == "${datasets[0]}" ]] || datasets+=("$home_dataset")
+    fi
+
+    echo -e "\e[32m$(omarchy-i18n snapshot.create)\e[0m"
+    if [[ $backend == "systemd-boot" ]] && grep -qx 'phase=active' "$STORE/state"; then
+      sudo omarchy-boot-sync zfs-snapshot "${OMARCHY_ZFS_CHECKPOINT:-$(date +%s)}" "${datasets[1]:-}"
+      echo "$(omarchy-i18n snapshot.bootSelectable)"
+    else
+      DESC="$(omarchy-version 2>/dev/null || echo unknown)"
+      version=${DESC//[^A-Za-z0-9_.:-]/-}
+      snapshot="omarchy-$version-$(date +%Y%m%d%H%M%S)"
+      sudo zfs snapshot "${datasets[@]/%/@$snapshot}"
+    fi
+
+    for dataset in "${datasets[@]}"; do
+      # Boot origins are retired with their UKIs and clones by boot-sync.
+      mapfile -t snapshots < <(sudo zfs list -H -t snapshot -o name -s creation -d 1 "$dataset" |
+        awk -v prefix="$dataset@omarchy-" -v root="${datasets[0]}@omarchy-boot-" 'index($0, prefix) == 1 && index($0, root) != 1')
+      while ((${#snapshots[@]} > 5)); do
+        sudo zfs destroy "${snapshots[0]}"
+        snapshots=("${snapshots[@]:1}")
+      done
+    done
+    exit 0
+    ;;
+  list)
+    if [[ ! -d $STORE/zfs ]]; then
+      sudo zfs list -t snapshot -d 1 "$(findmnt -n -o SOURCE /)"
+      exit 0
+    fi
+    ;;
+  restore)
+    echo "Restoring ZFS snapshots from the boot menu is not supported" >&2
+    exit 2
+    ;;
+  boot) ;;
+  *)
+    echo "$USAGE" >&2
+    exit 1
+    ;;
+  esac
+elif omarchy-cmd-missing snapper; then
   exit 127 # omarchy-update can use this to just ignore if snapper is not available
 fi
-
-# Without the boot commands (an older install), snapshots work as on Limine.
-backend=$(omarchy-boot-backend 2>/dev/null || echo limine)
 
 # The snapshot the running system was booted from, if any.
 booted_snapshot() {
@@ -106,7 +152,11 @@ boot)
     sudo test -s "$boot/EFI/Linux/${entry%%@*}" || { echo "$(omarchy-i18n snapshot.bootImageMissing "$number")" >&2; exit 1; }
   fi
   sudo bootctl set-oneshot "$entry"
-  echo "$(omarchy-i18n snapshot.bootNext "$number")"
+  if [[ $entry == omarchy-zfs-*.efi ]]; then
+    echo "$(omarchy-i18n snapshot.bootNextZfs "$number")"
+  else
+    echo "$(omarchy-i18n snapshot.bootNext "$number")"
+  fi
   confirm_reboot "$(omarchy-i18n snapshot.rebootIntoConfirm "$number")"
   ;;
 restore)

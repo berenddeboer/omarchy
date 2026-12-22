@@ -119,6 +119,14 @@ expected_steps() {
     omarchy-update-restart
 }
 
+mkdir -p "$OMARCHY_BOOT_STORE"
+printf 'zfs_root=tank/ROOT/default\nphase=active\n' >"$OMARCHY_BOOT_STORE/state"
+if FAILING_STEP=omarchy-snapshot run_update -y || grep -q '^omarchy-update-keyring ' "$test_tmp/steps"; then
+  fail "a failed ZFS recovery checkpoint must stop the update before package changes"
+fi
+rm "$OMARCHY_BOOT_STORE/state"
+pass "a managed ZFS update requires a recovery checkpoint even with -y"
+
 run_update -y || fail "an update where everything works reports a failure"
 diff <(expected_steps) <(steps_run) >"$test_tmp/order" ||
   fail "an update where everything works does not run every step in order" "$(cat "$test_tmp/order")"

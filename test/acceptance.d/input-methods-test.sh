@@ -140,6 +140,10 @@ verify_text() {
   pass "$1 commits composed text"
 }
 
+read_selection() {
+  wl-paste --no-newline > "$work/result" && [[ -s $work/result ]]
+}
+
 installed=()
 for method in mozc hangul pinyin chewing cangjie5; do
   omarchy-setup-input "$method" > "$ARTIFACTS/setup-input-$method.log" 2>&1 ||
@@ -172,7 +176,7 @@ for method in mozc hangul pinyin chewing cangjie5; do
     case "$toolkit" in
       gtk) command="python $work/entry.py"; class='^org\.omarchy\.ime-test-gtk$' ;;
       qt) command="qml6 $work/entry.qml"; class='^org\.qt-project\.qml6?$' ;;
-      browser) command="chromium --user-data-dir=$work/chromium --no-first-run --app=file://$work/omarchy-ime-entry.html"; class='^chrome-.*_omarchy-ime-entry\.html-Default$' ;;
+      browser) command="google-chrome-stable --user-data-dir=$work/chrome --no-first-run --app=file://$work/omarchy-ime-entry.html"; class='^chrome-.*_omarchy-ime-entry\.html-Default$' ;;
     esac
     launch_app "uwsm app -- $command"
     wait_until "$method $toolkit opens" 30 window_present "$class"
@@ -183,8 +187,7 @@ for method in mozc hangul pinyin chewing cangjie5; do
     fcitx5-remote -c
     wl-copy --clear
     wtype -M ctrl -k a -k c -m ctrl
-    sleep 0.3
-    wl-paste --no-newline > "$work/result" || fail "$method $toolkit copies committed text"
+    wait_until "$method $toolkit copies committed text" 5 read_selection
     verify_text "$method $toolkit"
     screenshot "success-input-$method-$toolkit-committed"
     close_windows "$class"

@@ -555,6 +555,47 @@ EFI_LOG="$test_tmp/efi.log" \
   fail "register_trial leaves BootOrder untouched when original order is empty" "$(cat "$test_tmp/efi.log")"
 pass "register_trial appends the trial entry once at the end of BootOrder while keeping Limine first"
 
+# The manual trial on ZFS can boot Limine's old UKI through systemd-boot.
+# Only our new image on the intended dataset can retire the fallback.
+new_esp
+run 'PACMAN_HOOKS_DIR=$1/hooks
+  state_set zfs_root zroot/ROOT/default
+  state_set phase trial
+  state_set loader_entry 000F
+  mkdir -p "$ESP/loader"
+  echo "default omarchy-new.efi" >"$ESP/loader/loader.conf"
+  printf "omarchy\tomarchy-new.efi\tOmarchy\n" >"$STORE/entries"
+  started_by_systemd_boot() { :; }
+  boot_current() { echo 000F; }
+  efivar_string() { echo "$selected_id"; }
+  findmnt() { echo "$root"; }
+  loader_first() { :; }
+  omarchy-boot-sync() { [[ $1 == verify ]]; }
+  root=zroot/ROOT/default selected_id=omarchy_linux.efi
+  confirm
+  [[ $(phase) == trial ]]
+  selected_id=omarchy-manual.efi
+  printf "omarchy\tomarchy-manual.efi\tOmarchy\n" >>"$STORE/entries"
+  confirm
+  [[ $(phase) == trial ]]
+  root=zroot/ROOT/rescue selected_id=omarchy-new.efi
+  confirm
+  [[ $(phase) == trial ]]
+  root=zroot/ROOT/default
+  confirm
+  [[ $(phase) == promoted ]]
+  state_set final_step packages
+  touch "$ESP/limine.conf" "$ESP/EFI/Linux/omarchy_linux.efi" "$ESP/EFI/Linux/omarchy-new.efi"
+  snapper() { exit 90; }
+  boot_entry_for() { :; }
+  confirm
+  [[ -f $ESP/limine.conf ]]
+  boot_id() { echo another-boot; }
+  confirm
+  [[ $(phase) == active && ! -f $ESP/limine.conf && ! -f $ESP/EFI/Linux/omarchy_linux.efi && -f $ESP/EFI/Linux/omarchy-new.efi ]]' ||
+  fail "only two verified ZFS boots remove Limine without Snapper"
+pass "a legacy UKI or rescue dataset does not count as a ZFS migration boot"
+
 # Repeating confirm on the trial boot itself must never finalize before a reboot,
 # even when BootCurrent matches. An unreadable boot_id also refuses stale-BootCurrent
 # finalization. Once a new boot starts (boot_id changed), promoted finalizes even
@@ -759,6 +800,19 @@ run_with_efi_table() {
   shift
   PATH="$test_tmp/bin:$PATH" EFI_LOG="$test_tmp/efi.log" EFI_TABLE="$(printf '%s\n' "$@")" run "$script"
 }
+
+new_esp
+: >"$test_tmp/efi.log"
+efibootmgr_table_stub
+run_with_efi_table 'state_set zfs_root zroot/ROOT/default
+    state_set boot_order 000C,0010,000F
+    loader_entry() { echo 000F; }
+    boot_entry_for() { echo 000C; }
+    register_trial' 'BootOrder: 000C,0010,000F' 'Boot000C* Limine' 'Boot0010* Other OS' 'Boot000F* Omarchy Boot' ||
+  fail "the ZFS trial is registered"
+grep -qx -- "--quiet --bootorder 000C,000F,0010" "$test_tmp/efi.log" ||
+  fail "the trial goes directly after Limine, preserving other firmware entries" "$(cat "$test_tmp/efi.log")"
+pass "the ZFS trial stays near the front even when reusing a firmware entry"
 
 # Retried registration (#21771): saved 0000,0003,0001,0002,0004, firmware now
 # lists 0000, 0003 and the new trial entry 0005.

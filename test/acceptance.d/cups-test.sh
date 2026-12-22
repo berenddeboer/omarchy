@@ -44,6 +44,10 @@ if systemctl is-active --quiet cups.service 2>/dev/null && sudo -n true 2>/dev/n
   ! systemctl is-active --quiet cups.service 2>/dev/null ||
     fail "CUPS stays inactive until a client connects"
 fi
+# lpstat -r can report a listening socket before cupsd has started. Make a
+# request that requires the scheduler itself to send an HTTP response.
+curl --silent --show-error --max-time 10 --unix-socket /run/cups/cups.sock \
+  --output /dev/null http://localhost/ || fail "CUPS responds on its local socket"
 [[ $(LC_ALL=C timeout 10 lpstat -r 2>&1) == "scheduler is running" ]] ||
   fail "the CUPS scheduler answers on demand"
 systemctl is-active --quiet cups.service || fail "CUPS activates on demand"

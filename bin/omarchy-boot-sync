@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # omarchy:summary=Build and publish the boot images systemd-boot starts, with a menu entry per snapshot
-# omarchy:args=sync | import PKGBASE KVER VMLINUZ INITRAMFS | pin NUMBER | prefer PKGBASE | preferred | windows | cmdline | verify | status | restore-stage SNAPSHOT|backup | restore-commit | restore-cancel
+# omarchy:args=sync | import PKGBASE KVER VMLINUZ INITRAMFS | pin NUMBER | zfs-snapshot NUMBER [HOME_DATASET] | prefer PKGBASE | preferred | windows | cmdline | verify | status | restore-stage SNAPSHOT|backup | restore-commit | restore-cancel
 # omarchy:hidden=true
 # omarchy:requires-sudo=true
 
@@ -25,6 +25,7 @@
 # back from a broken kernel, initramfs or command line change boots the old
 # ones. Snapshots taken before the machine switched to systemd-boot have no pin
 # and are not offered; omarchy-boot-switch deletes them when it finishes.
+# ZFS uses a separate, frozen UKI per writable clone of a root snapshot.
 
 set -euo pipefail
 
@@ -108,6 +109,8 @@ kv_set() {
 state_get() { kv_get "$STORE/state" "$1"; }
 state_set() { kv_set "$STORE/state" "$1" "$2"; }
 
+ZFS_ROOT=$(state_get zfs_root)
+
 effective_secure_boot() {
   if [[ -n $MODE_OVERRIDE ]]; then
     echo "$MODE_OVERRIDE"
@@ -128,6 +131,12 @@ namespace() {
 # root that a restore replaces, so every writer checks the mount first.
 check_store() {
   [[ ${OMARCHY_BOOT_TEST:-} == "1" ]] && return 0
+  if [[ -n $ZFS_ROOT ]]; then
+    [[ $(findmnt -n -o FSTYPE,SOURCE --mountpoint /) == "zfs $ZFS_ROOT" &&
+      $(findmnt -n -o SOURCE --target "$STORE") == "$ZFS_ROOT" ]] ||
+      die "the boot store and running root must both be on $ZFS_ROOT"
+    return
+  fi
   local fstype fsroot
   read -r fstype fsroot < <(findmnt -n -o FSTYPE,FSROOT --mountpoint "$STORE" 2>/dev/null) ||
     die "the boot store is not mounted at $STORE"
@@ -160,12 +169,14 @@ check_esp() {
 # snapshot, or the root a factory reset is building
 # (omarchy-boot-switch install sets OMARCHY_BOOT_LIVE_ROOT=/ in its chroot).
 LIVE_ROOT_OVERRIDE=${OMARCHY_BOOT_LIVE_ROOT:-}
+[[ -z $ZFS_ROOT ]] || LIVE_ROOT_OVERRIDE=${LIVE_ROOT_OVERRIDE:-/}
 
 live_root() {
   echo "${LIVE_ROOT_OVERRIDE:-$TOP/@}"
 }
 
 mount_top() {
+  [[ -z $ZFS_ROOT ]] || return 0
   [[ ${OMARCHY_BOOT_TEST:-} == "1" ]] && return 0
   mountpoint -q "$TOP" && return 0
   local device
@@ -319,12 +330,35 @@ prune_current() {
   done
 }
 
+# A generic Btrfs initramfs, or a kernel whose DKMS build failed, cannot
+# import the pool. Reject it before moving the current image link.
+check_zfs_image() {
+  local cmdline=$1 kver=$2 initramfs=$3
+  awk -v root="root=ZFS=$ZFS_ROOT" '
+    { for (i=1; i<=NF; i++) {
+      if ($i ~ /^root=/) { if ($i != root) exit 1; seen=1 }
+      if ($i ~ /^zfs_boot_only=/) { if ($i != "zfs_boot_only=1") exit 1; only=1 }
+    } }
+    END { if (!seen || !only) exit 1 }
+  ' <<<"$cmdline" || die "expected root=ZFS=$ZFS_ROOT and zfs_boot_only=1"
+  modinfo -k "$kver" zfs >/dev/null || die "no ZFS module for $kver"
+  lsinitcpio -l "$initramfs" | awk -v kver="$kver" '
+    $0 == "etc/hostid" { hostid=1 }
+    $0 == "hooks/zfs" { hook=1 }
+    index($0, "usr/lib/modules/" kver "/") == 1 && /\/zfs\.ko(\..*)?$/ { module=1 }
+    END { exit !(hostid && hook && module) }
+  ' || die "missing ZFS module, hook or hostid in the initramfs for $kver"
+}
+
 cmd_import() {
   (($# == 4)) || die "usage: import PKGBASE KVER VMLINUZ INITRAMFS"
   local pkgbase=$1 kver=$2 vmlinuz=$3 initramfs=$4 cmdline hash image dir
   [[ -s $vmlinuz && -s $initramfs ]] || die "import: missing kernel or initramfs for $pkgbase"
   cmdline=$(assemble_cmdline "${OMARCHY_BOOT_CMDLINE_ROOT:-/}")
   [[ $cmdline == *root=* ]] || die "import: /etc/kernel/cmdline names no root="
+  if [[ -n $ZFS_ROOT ]]; then
+    check_zfs_image "$cmdline" "$kver" "$initramfs"
+  fi
   hash=$( { sha256sum <"$vmlinuz"; sha256sum <"$initramfs"; printf '%s' "$cmdline"; } | sha256sum | cut -c1-12)
   image=$pkgbase-$hash
   dir=$(image_dir "$image")
@@ -407,6 +441,7 @@ info_field() {
 
 # Snapshot numbers with a pin whose image still exists, newest first.
 bootable_snapshots() {
+  [[ -z $ZFS_ROOT ]] || return 0
   local dir num image
   {
     for dir in "$(snapshots_dir)"/*/; do
@@ -427,6 +462,136 @@ bootable_snapshots() {
       fi
     fi
   } | sort -rnu
+}
+
+# Freeze a complete UKI per writable clone. Its separate filename namespace
+# keeps live kernel removals and later ukify changes away from recovery.
+zfs_uki() { echo "omarchy-zfs-$(namespace)-$1.efi"; }
+zfs_clone() { echo "${ZFS_ROOT%/*}/omarchy-$1"; }
+zfs_title() { date -d "@$1" '+Omarchy snapshot %Y-%m-%d %H:%M:%S'; }
+
+zfs_cmdline() {
+  local cmdline=$1 clone=${2:-} token tokens=() out=() roots=0 encryption_root hooks=""
+  encryption_root=$(zfs get -H -o value encryptionroot "$ZFS_ROOT") || die "cannot check encryption on $ZFS_ROOT"
+  if [[ -z $clone && $encryption_root == "-" ]]; then
+    echo "$cmdline"
+    return
+  fi
+  read -ra tokens <<<"$cmdline"
+  for token in "${tokens[@]}"; do
+    case $token in
+    "root=ZFS=$ZFS_ROOT") ((++roots)); out+=("root=ZFS=${clone:-$ZFS_ROOT}") ;;
+    root=* | zfs=* | --) die "ambiguous ZFS root command line: $token" ;;
+    ro | rw | resume=* | resume_offset=* | noresume) [[ -n $clone ]] || out+=("$token") ;;
+    disablehooks=*) hooks=${token#*=} ;;
+    *) out+=("$token") ;;
+    esac
+  done
+  ((roots == 1)) || die "expected a single root=ZFS=$ZFS_ROOT"
+  # Older images use Plymouth, which hides the ArchZFS console prompt.
+  # This leaves omarchy-splash and its ZFS key provider enabled.
+  if [[ $encryption_root != "-" && ,$hooks, != *,plymouth,* ]]; then
+    hooks=${hooks:+$hooks,}plymouth
+  fi
+  [[ -z $hooks ]] || out+=("disablehooks=$hooks")
+  [[ -z $clone ]] || out+=(rw noresume)
+  echo "${out[*]}"
+}
+
+# Renames, promotions and replacements break the identity of the pair.
+zfs_identity() {
+  local clone origin=$ZFS_ROOT@omarchy-boot-$1
+  clone=$(zfs_clone "$1")
+  [[ $(zfs get -H -o value origin "$clone") == "$origin" ]] || return 1
+  zfs get -Hp -o value guid "$clone" "$origin" | paste -sd:
+}
+
+zfs_pins() {
+  local pin
+  for pin in "$STORE"/zfs/[0-9]*; do
+    if [[ -f $pin && ${pin##*/} =~ ^[0-9]{10}$ ]]; then
+      echo "${pin##*/}"
+    fi
+  done | sort -rn
+}
+
+verify_zfs_pins() {
+  local num identity digest file
+  for num in $(zfs_pins); do
+    read -r identity digest <"$STORE/zfs/$num"
+    file=$(zfs_uki "$num")
+    [[ $(zfs_identity "$num") == "$identity" && $(entry_id "snapshot-$num") == "$file" &&
+      $(sha256sum <"$BOOT/EFI/Linux/$file" | cut -d' ' -f1) == "$digest" ]] ||
+      die "ZFS snapshot $num no longer matches its boot entry"
+  done
+}
+
+prune_zfs_pins() {
+  local num identity clone file oneshot default keep=5
+  oneshot=$(efivar_string LoaderEntryOneShot)
+  default=$(efivar_string LoaderEntryDefault)
+  for num in $(zfs_pins); do
+    if ((keep > 0)); then
+      keep=$((keep - 1))
+      continue
+    fi
+    file=$(zfs_uki "$num")
+    [[ $file != "${oneshot%%@*}" && $file != "${default%%@*}" ]] || continue
+    clone=$(zfs_clone "$num")
+    read -r identity _ <"$STORE/zfs/$num"
+    [[ $(zfs_identity "$num") == "$identity" && $(zfs get -H -o value mounted "$clone") == "no" ]] || continue
+    # A clone with snapshots or children belongs to the user.
+    [[ $(zfs list -H -r -t all -o name "$clone") == "$clone" &&
+      $(zfs get -H -o value clones "$ZFS_ROOT@omarchy-boot-$num") == "$clone" ]] || continue
+    rm "$BOOT/EFI/Linux/$file"
+    rm "$STORE/zfs/$num"
+    zfs destroy "$clone"
+    zfs destroy "$ZFS_ROOT@omarchy-boot-$num"
+  done
+}
+
+cmd_zfs_snapshot() {
+  local num=${1:-} home=${2:-} image cmdline clone origin profile file identity digest
+  [[ $num =~ ^[0-9]{10}$ && $ZFS_ROOT == */* && $(state_get phase) == "active" &&
+    $(effective_secure_boot) != "enabled" ]] || die "ZFS snapshot boot requires an active UKI boot store"
+  cmd_verify
+  image=$(current_image "$(preferred_kernel "$(live_root)")")
+  [[ -n $image ]] || die "no live image for the ZFS root"
+  cmdline=$(image_get "$image" CMDLINE)
+  check_zfs_image "$cmdline" "$(image_get "$image" KVER)" "$(image_dir "$image")/initramfs.img"
+  clone=$(zfs_clone "$num")
+  cmdline=$(zfs_cmdline "$cmdline" "$clone")
+  origin=$ZFS_ROOT@omarchy-boot-$num
+  profile=$(printf 'snapshot-%s\x1f%s\x1f\x1f1.%s\x1f%s' "$num" "$(zfs_title "$num")" "$num" "$cmdline")
+  file=$BOOT/EFI/Linux/$(zfs_uki "$num")
+  mkdir -p "$STORE/zfs"
+  [[ ! -e $file && ! -e $STORE/zfs/$num ]] || die "ZFS snapshot $num already exists"
+  # Build before touching the pool, but expose the UKI only once its root
+  # exists. Keep the previous entries even when the ESP fills up.
+  build_uki "$image" "$profile" "$file.pending"
+  BUILD_STAGED=$file.pending
+  local targets=("$origin")
+  [[ -z $home ]] || targets+=("$home@omarchy-boot-$num")
+  zfs snapshot "${targets[@]}"
+  if ! zfs clone -u -o canmount=noauto -o mountpoint=/ "$origin" "$clone"; then
+    # Only this invocation's successfully created snapshots can be removed.
+    local target
+    for target in "${targets[@]}"; do
+      zfs destroy "$target"
+    done
+    die "could not clone $origin"
+  fi
+  identity=$(zfs_identity "$num")
+  digest=$(sha256sum <"$file.pending" | cut -d' ' -f1)
+  printf '%s %s\n' "$identity" "$digest" >"$STORE/zfs/.new"
+  mv -T "$file.pending" "$file"
+  BUILD_STAGED=""
+  mv -T "$STORE/zfs/.new" "$STORE/zfs/$num"
+  sync "$file" "$BOOT/EFI/Linux" "$STORE/zfs/$num" "$STORE/zfs"
+  prune_zfs_pins
+  cmd_sync
+  cmd_verify
+  log "snapshot $num: $clone"
 }
 
 snapshot_details() {
@@ -528,7 +693,7 @@ reclaim_uki_space() {
 }
 
 build_uki() {
-  local image=$1 profiles=$2 out=$3 work dir kver id pretty title order cmdline n=0
+  local image=$1 profiles=$2 output=$3 work dir kver id pretty title order cmdline n=0
   dir=$(image_dir "$image")
   kver=$(image_get "$image" KVER)
   work=$(build_work_dir "$dir")
@@ -572,21 +737,25 @@ build_uki() {
 
   # Stage beside the old file and rename over it, so a crash never leaves a
   # half-written image as the entry the machine boots.
-  rm -f "$out.new"
+  rm -f "$output.new"
   local free need
   free=$(df --output=avail -B1 "$BOOT" | tail -1)
   need=$(($(stat -c %s "$work/uki.efi") + 8 * 1024 * 1024))
-  if ((free <= need)); then
+  # Recovery is staged outside the live sync's wanted set. Reserve room
+  # for the kernel update to stage another image without deleting the live UKI.
+  if [[ $output == *.pending ]]; then
+    need=$((need + $(stat -c %s "$work/uki.efi")))
+  elif ((free <= need)); then
     reclaim_uki_space "$need" "$(namespace)"
     free=$(df --output=avail -B1 "$BOOT" | tail -1)
   fi
   ((free > need)) || die "$BOOT has $((free / 1024 / 1024)) MB free, $((need / 1024 / 1024)) MB needed; keeping the published images"
-  BUILD_STAGED=$out.new
-  cp "$work/uki.efi" "$out.new"
-  sync "$out.new"
-  mv -f "$out.new" "$out"
+  BUILD_STAGED=$output.new
+  cp "$work/uki.efi" "$output.new"
+  sync "$output.new"
+  mv -f "$output.new" "$output"
   BUILD_STAGED=""
-  sync "$(dirname "$out")"
+  sync "$(dirname "$output")"
   rm -rf "$work"
   BUILD_WORK=""
 }
@@ -871,7 +1040,7 @@ cmd_sync() {
   preferred=$(preferred_kernel "$(live_root)")
 
   # The live system: one profile per installed kernel with a stored image.
-  local order=999999
+  local order=999999 cmdline
   while read -r pkgbase kver; do
     image=$(current_image "$pkgbase")
     if [[ -z $image ]]; then
@@ -882,7 +1051,11 @@ cmd_sync() {
     [[ $pkgbase == "$preferred" ]] || pretty="Omarchy ($pkgbase)"
     local this_order=$order
     [[ $pkgbase == "$preferred" ]] && this_order=1000000
-    profiles[$image]+=$(printf 'omarchy\x1f%s\x1f\x1f%s\x1f%s' "$pretty" "$this_order" "$(image_get "$image" CMDLINE)")$'\n'
+    cmdline=$(image_get "$image" CMDLINE)
+    if [[ -n $ZFS_ROOT ]]; then
+      cmdline=$(zfs_cmdline "$cmdline")
+    fi
+    profiles[$image]+=$(printf 'omarchy\x1f%s\x1f\x1f%s\x1f%s' "$pretty" "$this_order" "$cmdline")$'\n'
     order=$((order - 1))
   done < <(root_kernels "$(live_root)")
 
@@ -993,6 +1166,11 @@ cmd_sync() {
     done <<<"$sorted"
   done
 
+  if [[ -n $ZFS_ROOT ]]; then
+    for num in $(zfs_pins); do
+      entries+=("$(printf 'snapshot-%s\t%s\t%s' "$num" "$(zfs_uki "$num")" "$(zfs_title "$num")")")
+    done
+  fi
   if ((${#entries[@]})); then
     printf '%s\n' "${entries[@]}" | sort >"$STORE/entries.new"
   else
@@ -1297,6 +1475,11 @@ cmd_verify() {
       [[ -s $file ]] || { echo "$file is missing" >&2; status=1; }
     fi
   done < <(root_kernels "$vroot")
+  if [[ -n $ZFS_ROOT && -d $STORE/zfs ]]; then
+    verify_zfs_pins
+    [[ $(loader_default_file) == "omarchy-$ns-$(current_image "$(preferred_kernel "$vroot")").efi" ]] ||
+      die "the default boot entry does not match the live ZFS root"
+  fi
   return "$status"
 }
 
@@ -1643,9 +1826,16 @@ cmd_secure_disable() {
   gc_images
 }
 
+if [[ -n $ZFS_ROOT ]]; then
+  case ${1:-} in
+  pin | restore-*) die "Snapper boot entries and restores are unavailable on ZFS" ;;
+  esac
+fi
+
 case ${1:-} in
 sync) with_lock; cmd_sync ;;
 import) shift; with_lock; check_store; cmd_import "$@" ;;
+zfs-snapshot) shift; with_lock; cmd_zfs_snapshot "$@" ;;
 pin) shift; with_lock; check_store; mount_top; cmd_pin "$@" ;;
 cmdline) assemble_cmdline "${OMARCHY_BOOT_CMDLINE_ROOT:-/}" ; echo ;;
 prefer) shift; with_lock; check_store; cmd_prefer "$@" ;;
@@ -1659,5 +1849,5 @@ status) cmd_status ;;
 restore-stage) shift; with_lock; cmd_restore_stage "$@" ;;
 restore-cancel) with_lock; cmd_restore_cancel ;;
 restore-commit) with_lock; cmd_restore_commit ;;
-*) die "usage: omarchy-boot-sync sync | import PKGBASE KVER VMLINUZ INITRAMFS | pin NUMBER | windows | verify | status | restore-stage SNAPSHOT|backup | restore-cancel | restore-commit" ;;
+*) die "usage: omarchy-boot-sync sync | import PKGBASE KVER VMLINUZ INITRAMFS | pin NUMBER | zfs-snapshot NUMBER [HOME_DATASET] | windows | verify | status | restore-stage SNAPSHOT|backup | restore-cancel | restore-commit" ;;
 esac

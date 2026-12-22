@@ -59,3 +59,24 @@ for status in 0 2; do
   (( got == status )) || fail "an answer cut short by the read's time limit still arrives" "unlock exited $status, ask-for-password $got"
 done
 pass "an answer cut short by the read's time limit still arrives"
+
+# An external unlock of the pool must also release a waiting clone boot.
+# No one answers the splash in this case.
+sed -i '1c#!/bin/bash' "$test_tmp/plymouth"
+chmod +x "$test_tmp/plymouth"
+sed "s|/usr/lib/omarchy-splash/plymouth|$test_tmp/plymouth|" "$ROOT/default/splash/zfs-load-key" >"$test_tmp/provider"
+cat >"$test_tmp/zfs" <<'SH'
+#!/bin/bash
+case "$*" in
+  "get -H -o value keyformat tank") echo passphrase ;;
+  "get -H -o value keystatus tank")
+    if [[ -e $RUN/request ]]; then echo available; else echo unavailable; fi ;;
+  *) exit 1 ;;
+esac
+SH
+chmod +x "$test_tmp/zfs"
+PATH="$test_tmp:$PATH" RUN="$run" DATASET=tank/ROOT/clone ENCRYPTIONROOT=tank KEYLOCATION=prompt \
+  BASH_ENV="$test_tmp/timed-read.sh" timeout 6 bash -c 'source "$1"' -- "$test_tmp/provider" ||
+  fail "the splash waited after another agent unlocked the ZFS encryption root"
+[[ $(<"$run/unlocked") == "$(<"$run/last-request")" ]] || fail "the ZFS prompt did not settle"
+pass "an external ZFS unlock releases a clone's prompt"

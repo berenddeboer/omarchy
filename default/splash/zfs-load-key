@@ -1,0 +1,17 @@
+# Sourced by ArchZFS in a subshell for each locked encryption root. The
+# splash client splits commands on spaces. Leave other key sources, formats
+# and names it cannot represent to ArchZFS, with the console uncovered.
+# This is Omarchy's client for its own UI, also linked as /usr/bin/plymouth
+# for mkinitcpio's encrypt hook. The image contains no Plymouth daemon.
+splash=/usr/lib/omarchy-splash/plymouth
+"$splash" --ping || return 1
+case $ENCRYPTIONROOT in
+  "" | *[!a-zA-Z0-9_.:/-]*) ;;
+  *)
+    if [ "$KEYLOCATION" = prompt ] && [ "$(zfs get -H -o value keyformat "$ENCRYPTIONROOT")" = passphrase ]; then
+      "$splash" ask-for-password --command="zfs load-key $ENCRYPTIONROOT" && return 0
+    fi
+    ;;
+esac
+"$splash" quit
+return 1

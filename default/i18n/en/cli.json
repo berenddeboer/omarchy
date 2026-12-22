@@ -544,6 +544,7 @@
   "snapshot.noBootEntry": "Snapshot %1 has no boot entry.",
   "snapshot.bootImageMissing": "The boot image of snapshot %1 is missing.",
   "snapshot.bootNext": "The next boot starts snapshot %1. Changes made while it runs are discarded at the reboot after; restore it to keep it.",
+  "snapshot.bootNextZfs": "The next boot starts a writable clone of snapshot %1. The following boot returns to the normal root. Changes to the clone last until it expires.",
   "snapshot.rebootIntoConfirm": "Reboot into snapshot %1 now?",
   "snapshot.nextReboot": "It happens at the next reboot.",
   "snapshot.restoreWhich": "Restore which snapshot?",

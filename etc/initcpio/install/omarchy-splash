@@ -93,6 +93,10 @@ build() {
     add_file "$source/$script" "/usr/lib/omarchy-splash/$script" 755
   done
   add_symlink /usr/bin/plymouth /usr/lib/omarchy-splash/plymouth
+  if [[ " ${HOOKS[*]} " == *" zfs "* ]]; then
+    # Let the administrator's automatic key providers try first.
+    add_file "$source/zfs-load-key" /etc/zfs/initramfs-tools-load-key.d/zz-omarchy-splash 644
+  fi
   add_file "$source/sway.conf" /usr/lib/omarchy-splash/sway.conf
   # The login screen shares these files and runs from the real root.
   for file in "$source"/ui/*.qml; do

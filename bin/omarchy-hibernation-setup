@@ -36,6 +36,11 @@ if [[ $(omarchy-boot-backend) == none ]]; then
   exit 0
 fi
 
+if [[ $(findmnt -n -o FSTYPE / 2>/dev/null || true) != "btrfs" ]]; then
+  echo "Skipping hibernation setup (requires Btrfs root filesystem)"
+  exit 0
+fi
+
 MKINITCPIO_CONF="/etc/mkinitcpio.conf.d/omarchy_resume.conf"
 SWAP_FILE="/swap/swapfile"
 RESUME_REBUILD_PENDING="/var/lib/omarchy/hibernation-resume-rebuild"

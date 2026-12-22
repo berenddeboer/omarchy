@@ -23,7 +23,8 @@
 # confirm (run at every boot by omarchy-boot-confirm.service) moves trial to
 # promoted and promoted to active. revert puts Limine back up to active.
 #
-# Snapshots taken before the switch can't be booted from systemd-boot: their
+# On ZFS the store lives on the root dataset; native snapshots stay independent.
+# Btrfs snapshots taken before the switch can't be booted from systemd-boot: their
 # roots expect Limine. They are deleted when the switch finishes.
 #
 # install sets up a machine that never had Limine: the installer and a factory
@@ -95,6 +96,10 @@ kv_set() {
 state_get() { kv_get "$STORE/state" "$1"; }
 state_set() { kv_set "$STORE/state" "$1" "$2"; }
 phase() { state_get phase; }
+
+zfs_root() {
+  [[ -f /etc/default/omarchy-zfs && $(findmnt -n -o FSTYPE --mountpoint /) == "zfs" ]]
+}
 
 # What the next login is told, and the boot that said it. The switch's own
 # notices are shown by the terminal omarchy-setup-security-secure-boot reopens
@@ -292,7 +297,7 @@ machine_fits() {
   # A snapshot boot mounts / as an overlay; its btrfs root is still underneath.
   local fstype fsroot
   read -r fstype fsroot < <(findmnt -n -o FSTYPE,FSROOT --mountpoint /)
-  [[ $fstype == "btrfs" ]] || snapshot_boot || problem "The root filesystem isn't the btrfs @ subvolume Omarchy installs."
+  [[ $fstype == "btrfs" ]] || zfs_root || snapshot_boot || problem "The root filesystem isn't an Omarchy Btrfs or ZFS root."
 }
 
 snapshot_boot() {
@@ -331,12 +336,25 @@ preflight() {
   fi
   # Limine boots from one ESP, and the switch, its space check and revert keep to it.
   [[ $BOOT == "$ESP" ]] || problem "An XBOOTLDR partition is mounted at $BOOT; the switch moves only machines that boot from one ESP."
-  [[ -f /etc/snapper/configs/root ]] || problem "Snapper isn't set up, so there would be no snapshots to boot."
+  if [[ $fstype == "zfs" ]]; then
+    local dataset limine
+    dataset=$(findmnt -n -o SOURCE --mountpoint /)
+    [[ $dataset == */ROOT/default && $(zpool get -H -o value bootfs "${dataset%%/*}") == "$dataset" ]] ||
+      problem "Start the pool's default ZFS root before switching."
+    [[ -s /etc/hostid && -f /usr/lib/initcpio/hooks/zfs ]] || problem "The ZFS hostid or initramfs hook is missing."
+    limine=$(boot_entry_for '\EFI\limine\')
+    [[ -n $limine && $(boot_order) == "$limine"* ]] || problem "Limine must be first in the firmware boot order for the trial."
+    if efibootmgr | grep '^BootNext:' >/dev/null; then
+      problem "A one-time firmware boot is already scheduled."
+    fi
+  else
+    [[ -f /etc/snapper/configs/root ]] || problem "Snapper isn't set up, so there would be no snapshots to boot."
+  fi
   [[ -f $LOADER_SOURCE ]] || problem "systemd-boot isn't installed ($LOADER_SOURCE)."
   [[ ! -e ${OMARCHY_PROVISIONING_KEY:-/etc/omarchy/provisioning.key} ]] || problem "Finish setting up the machine's owner first."
   [[ ! -e /var/lib/pacman/db.lck ]] || problem "A package transaction is running."
 
-  if ! grep -q 'omarchy-restore' /etc/mkinitcpio.conf.d/00-omarchy-hooks.conf 2>/dev/null; then
+  if [[ $fstype != "zfs" ]] && ! grep -q 'omarchy-restore' /etc/mkinitcpio.conf.d/00-omarchy-hooks.conf 2>/dev/null; then
     problem "This Omarchy version's initramfs hooks aren't installed yet. Run omarchy update first."
   fi
 
@@ -426,6 +444,22 @@ store_fstab_entry() {
 }
 
 create_store() {
+  if zfs_root; then
+    local dataset
+    dataset=$(findmnt -n -o SOURCE --mountpoint /)
+    mkdir -p "$STORE"
+    [[ $(findmnt -n -o SOURCE --target "$STORE") == "$dataset" ]] || die "Boot store must be on $dataset."
+    [[ -z $(state_get zfs_root) || $(state_get zfs_root) == "$dataset" ]] || die "Boot store belongs to another dataset."
+    state_set zfs_root "$dataset"
+  else
+    mount_btrfs_store
+  fi
+  chmod 0755 "$STORE"
+  mkdir -p "$STORE/keys" "$STORE/backup"
+  chmod 0700 "$STORE/keys"
+}
+
+mount_btrfs_store() {
   local device fstab_line
   device=$(root_device)
   # A factory reset mounts the new root's own fresh store before it calls install.
@@ -444,9 +478,6 @@ create_store() {
   fi
   mkdir -p "$STORE"
   mountpoint -q "$STORE" || mount "$STORE"
-  chmod 0755 "$STORE"
-  mkdir -p "$STORE/keys" "$STORE/backup"
-  chmod 0700 "$STORE/keys"
 }
 
 convert_cmdline() {
@@ -585,15 +616,27 @@ register_trial() {
   if [[ -n $order ]]; then
     live=$(boot_order) || return 1
     order=$(boot_order_without "$order${live:+,$live}" "$num")
-    set_boot_order "${order:+$order,}$num" "$num" require-fallback
+    if [[ -n $(state_get zfs_root) ]]; then
+      # Dell firmware can ignore a trial at the end of a long BootOrder.
+      local fallback=${order%%,*}
+      [[ -n $fallback && $fallback == "$(boot_entry_for '\EFI\limine\')" ]] || die "Limine is no longer the fallback."
+      set_boot_order "$fallback,$num,$order" "$num" require-fallback
+    else
+      set_boot_order "${order:+$order,}$num" "$num" require-fallback
+    fi
   fi
   efibootmgr --quiet --bootnext "$num"
 }
 
 stage() {
   local current
-  current=$(boot_current)
   create_store
+  if [[ -n $(state_get zfs_root) ]]; then
+    # The machine may currently be on a manually scheduled systemd-boot trial.
+    current=$(boot_entry_for '\EFI\limine\')
+  else
+    current=$(boot_current)
+  fi
 
   state_set backend limine
   [[ -n $(state_get boot_order) ]] || state_set boot_order "$(boot_order)"
@@ -623,6 +666,17 @@ stage() {
 # --- confirm (every boot) -----------------------------------------------------------
 
 live_root() {
+  local dataset selected
+  dataset=$(state_get zfs_root)
+  if [[ -n $dataset ]]; then
+    # A hand-installed systemd-boot can also start Limine's old UKIs.
+    # Only a successful boot of a newly published image counts.
+    selected=$(efivar_string LoaderEntrySelected)
+    [[ -n $selected && $(findmnt -n -o SOURCE --mountpoint /) == "$dataset" ]] &&
+      grep -Fxq "default $selected" "$ESP/loader/loader.conf" &&
+      awk -F'\t' -v id="$selected" '$1 == "omarchy" && $2 == id { found=1 } END { exit !found }' "$STORE/entries"
+    return
+  fi
   [[ $(findmnt -n -o FSROOT --mountpoint /) == /@ ]]
 }
 
@@ -699,6 +753,7 @@ confirm() {
     fi
     ;;
   active)
+    [[ -z $(state_get zfs_root) ]] || return 0
     local result
     result=$(omarchy-boot-sync restore-commit || true)
     case $result in
@@ -736,6 +791,9 @@ drop_unbootable_snapshots() {
 finalize() {
   local step hooks_dir=${PACMAN_HOOKS_DIR:-/etc/pacman.d/hooks}
   step=$(state_get final_step)
+  if [[ -n $(state_get zfs_root) ]]; then
+    omarchy-boot-sync verify || return 1
+  fi
 
   if [[ -z $step || $step == "packages-started" ]]; then
     local package
@@ -761,7 +819,7 @@ finalize() {
     step=packages
   fi
 
-  if [[ $step == "packages" ]]; then
+  if [[ $step == "packages" && -z $(state_get zfs_root) ]]; then
     # A rollback point on the new loader before Limine's goes away.
     local number pin_image=""
     number=$(state_get recovery_snapshot)
@@ -791,8 +849,10 @@ finalize() {
     step=snapshot
   fi
 
-  if [[ $step == "snapshot" ]]; then
-    drop_unbootable_snapshots
+  if [[ $step == "snapshot" || $step == "packages" ]]; then
+    if [[ -z $(state_get zfs_root) ]]; then
+      drop_unbootable_snapshots
+    fi
     rm -rf "$ESP/EFI/limine" "$ESP/limine.conf" "$ESP/limine.conf.old" "$ESP/limine.conf.bak" "$ESP/limine_history"
     # limine-snapper-sync's copies of boot files, per machine.
     rm -rf "$ESP/$(cat "$MACHINE_ID_FILE")/limine_history"
@@ -872,7 +932,7 @@ install_fresh() {
     omarchy-boot-partitions --expect "$ESP" "$BOOT" >/dev/null || die "The boot partitions aren't the ones named ($ESP, $BOOT)."
   fi
   # stat, not findmnt: in a factory reset's chroot / is no mount of its own.
-  [[ $(stat -f -c %T /) == "btrfs" ]] || die "systemd-boot's boot images need the root on btrfs."
+  [[ $(stat -f -c %T /) == "btrfs" ]] || zfs_root || die "Expected an Omarchy Btrfs or ZFS root."
   [[ -f $LOADER_SOURCE ]] || die "systemd-boot isn't installed ($LOADER_SOURCE is missing)."
   [[ $(omarchy-boot-backend) == "systemd-boot" ]] || die "Install omarchy-boot-systemd first."
 
@@ -916,7 +976,7 @@ install_fresh() {
 
   # In the installer's chroot nothing may stay mounted inside the new root; it
   # mounts the store from fstab when it boots.
-  if systemd-detect-virt --chroot -q; then
+  if [[ -z $(state_get zfs_root) ]] && systemd-detect-virt --chroot -q; then
     umount "$TOP" 2>/dev/null || true
     ((store_was_mounted)) || umount "$STORE" 2>/dev/null || true
   fi
@@ -959,6 +1019,12 @@ revert() {
   [[ -f $STORE/backup/kernel-cmdline ]] && cp -a "$STORE/backup/kernel-cmdline" /etc/kernel/cmdline
   systemctl disable omarchy-boot-confirm.service >/dev/null 2>&1 || true
 
+  if [[ -n $(state_get zfs_root) ]]; then
+    # Never unmount the root dataset or edit its ESP-only fstab.
+    mv -T "$STORE" "$(mktemp -d "$STORE.reverted.XXXXXX")"
+    say "Omarchy boots with Limine again."
+    return
+  fi
   umount "$STORE" 2>/dev/null || true
   sed -i '/^# Omarchy boot images (omarchy-boot-switch)$/d; /[[:space:]]\/var\/lib\/omarchy\/boot[[:space:]]/d' /etc/fstab
   systemctl daemon-reload
@@ -1002,7 +1068,7 @@ queue_report() {
 }
 
 case ${1:-} in
-confirm | revert | install | --apply) [[ -z $PARTITIONS_ERROR ]] || die "$PARTITIONS_ERROR" ;;
+confirm | revert | install | --apply | --migrate-zfs) [[ -z $PARTITIONS_ERROR ]] || die "$PARTITIONS_ERROR" ;;
 esac
 
 case ${1:-} in
@@ -1013,6 +1079,17 @@ case ${1:-} in
 --check)
   if ((EUID != 0)); then exec sudo "$0" --check; fi
   run_preflight && say "This machine can move to systemd-boot."
+  ;;
+--migrate-zfs)
+  ((EUID == 0)) || die "--migrate-zfs runs as root"
+  zfs_root || exit 0
+  case $(phase) in
+  "" | staged)
+    run_preflight || exit 1
+    stage
+    say "Reboot to try systemd-boot. After a successful trial, reboot again to finish removing Limine."
+    ;;
+  esac
   ;;
 --apply)
   ((EUID == 0)) || die "--apply runs as root"
@@ -1057,7 +1134,10 @@ status)
     exit 0
   fi
   if [[ ${1:-} != "--yes" ]]; then
-    cat <<EOF
+    if zfs_root; then
+      say "Try systemd-boot with Limine as fallback. After two successful boots Limine is removed. Hold Space at startup to select snapshots created after the switch."
+    else
+      cat <<EOF
 Omarchy moves to systemd-boot, the boot loader a Secure Boot machine needs.
 Snapshots work as before: pick one from the boot menu (hold Space while the
 machine starts) or from System > Snapshots, and restore it from there.
@@ -1068,6 +1148,7 @@ firmware starts systemd-boot on its own. Snapshots taken before the switch can
 no longer be booted, so they are deleted once it finishes.
 
 EOF
+    fi
     as_root "$0" --check || exit 1
     gum confirm "Switch to systemd-boot?" || exit 0
   fi

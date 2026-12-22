@@ -77,7 +77,16 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
   wtype j
   sleep 0.15
 done
-wait_until "the layout map shows its keys" 15 screen_contains "to arrange"
+panel_contains() {
+  local geometry
+  geometry=$(hyprctl -j layers | jq -er --arg output "$primary" '
+    .[$output].levels["3"][] | select(.namespace == "omarchy-keyboard-panel") |
+    "\(.x),\(.y) \(.w)x\(.h)"') || return 1
+  grim -s 1 -g "$geometry" - | magick - -resize 300% -colorspace gray -auto-level png:- |
+    tesseract stdin stdout --psm 11 2>/dev/null | grep -Fi -- "$1" >/dev/null
+}
+
+wait_until "the layout map shows its keys" 15 panel_contains "to arrange"
 screenshot "success-monitor-panel-01-layout-hint"
 pass "the layout map shows its keys when the keyboard reaches it"
 
@@ -97,7 +106,7 @@ screenshot "success-monitor-panel-03b-right"
 pass "ctrl+l places the shown display right of the other"
 
 wtype r
-wait_until "r opens the rotate menu" 15 screen_contains "Normal"
+wait_until "r opens the rotate menu" 15 panel_contains "Normal"
 screenshot "success-monitor-panel-04-rotate-menu"
 wtype j
 sleep 0.3
